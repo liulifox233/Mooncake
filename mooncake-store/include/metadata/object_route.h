@@ -41,6 +41,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <chrono>
 #include <cstddef>
@@ -48,6 +49,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <shared_mutex>
 #include <span>
@@ -167,6 +169,7 @@ class KeySlot {
    private:
     friend class ObjectRoute;
     friend class SlotHandle;
+    friend struct SlotNode;
     template <LockMode>
     friend class Guard;
     friend struct test::ObjectRouteTestPeer;
@@ -222,17 +225,435 @@ class KeySlot {
                                                &KeySlot::eviction_hook_>>;
 };
 
-// Each slot is built in its map node and stays there while the map grows, so a
-// slot's address and its key's are stable.
-using SlotMap = std::unordered_map<std::string, KeySlot, TransparentStringHash,
-                                   std::equal_to<>>;
+// Heap-allocated node stored in a stripe's SlotTable. A node never moves while
+// in the route, so both the KeySlot address and its key string address stay
+// stable across incremental growth and shrink migrations.
+struct SlotNode {
+    std::unique_ptr<SlotNode> next;
+    size_t hash;
+    std::string key;
+    KeySlot slot;
 
-// One of a route's stripes: a share of its slots under one lock.
-// Cacheline-aligned so adjacent stripes do not false-share their shared_mutex.
-struct alignas(64) Stripe {
-    mutable std::shared_mutex lock;
-    SlotMap slots;
+    SlotNode(std::string_view key_view, size_t key_hash)
+        : hash(key_hash), key(key_view) {
+        slot.key_ = &key;
+    }
+    SlotNode(const SlotNode&) = delete;
+    SlotNode& operator=(const SlotNode&) = delete;
 };
+
+// Minimal power-of-two separate-chaining table for KeySlot nodes.
+// Uses `unique_ptr<SlotNode*[]>` (24B, trivially destructible) so Stripe fits
+// in 2 cache lines and freeing an empty retired table is O(1) without scanning.
+struct SlotTable {
+    std::unique_ptr<SlotNode*[]> buckets;
+    size_t bucket_count_ = 0;
+    size_t count = 0;
+
+    SlotTable() = default;
+    explicit SlotTable(size_t bucket_capacity) {
+        if (bucket_capacity > 0) {
+            const size_t cap = NextPowerOfTwo(bucket_capacity);
+            buckets = std::make_unique<SlotNode*[]>(cap);
+            bucket_count_ = cap;
+        }
+    }
+    SlotTable(SlotTable&& other) noexcept
+        : buckets(std::exchange(other.buckets, nullptr)),
+          bucket_count_(std::exchange(other.bucket_count_, 0)),
+          count(std::exchange(other.count, 0)) {}
+    SlotTable& operator=(SlotTable&& other) noexcept {
+        if (this != &other) {
+            Clear();
+            buckets = std::exchange(other.buckets, nullptr);
+            bucket_count_ = std::exchange(other.bucket_count_, 0);
+            count = std::exchange(other.count, 0);
+        }
+        return *this;
+    }
+    SlotTable(const SlotTable&) = delete;
+    SlotTable& operator=(const SlotTable&) = delete;
+    ~SlotTable() { Clear(); }
+
+    void Clear() noexcept {
+        if (count > 0) {
+            for (size_t i = 0; i < bucket_count_; ++i) {
+                std::unique_ptr<SlotNode> head(buckets[i]);
+                buckets[i] = nullptr;
+                while (head) {
+                    auto next = std::move(head->next);
+                    head = std::move(next);
+                }
+            }
+        }
+        buckets.reset();
+        bucket_count_ = 0;
+        count = 0;
+    }
+
+    [[nodiscard]] bool empty() const noexcept { return count == 0; }
+    [[nodiscard]] size_t size() const noexcept { return count; }
+    [[nodiscard]] size_t bucket_count() const noexcept { return bucket_count_; }
+
+    [[nodiscard]] static constexpr size_t NextPowerOfTwo(size_t n) noexcept {
+        if (n <= 16) {
+            return 16;
+        }
+        constexpr size_t kMaxPow2 =
+            size_t{1} << (std::numeric_limits<size_t>::digits - 1);
+        return n >= kMaxPow2 ? kMaxPow2 : std::bit_ceil(n);
+    }
+
+    // Stripes consume the low bits of `hash`; run fmix64 before bucket masking.
+    [[nodiscard]] static constexpr size_t MixHash(size_t hash) noexcept {
+        uint64_t x = static_cast<uint64_t>(hash);
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        x *= 0xc4ceb9fe1a85ec53ULL;
+        x ^= x >> 33;
+        return static_cast<size_t>(x);
+    }
+
+    [[nodiscard]] static constexpr size_t BucketIndex(size_t hash,
+                                                      size_t mask) noexcept {
+        return MixHash(hash) & mask;
+    }
+
+    [[nodiscard]] SlotNode* FindMixed(PrehashedStringView key,
+                                      size_t mixed_hash) const noexcept {
+        if (bucket_count_ == 0) {
+            return nullptr;
+        }
+        for (SlotNode* node = buckets[mixed_hash & (bucket_count_ - 1)];
+             node != nullptr; node = node->next.get()) {
+            if (node->hash == key.hash && node->key == key.value) {
+                return node;
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] SlotNode* Find(PrehashedStringView key) const noexcept {
+        return FindMixed(key, MixHash(key.hash));
+    }
+
+    SlotNode& InsertNode(std::unique_ptr<SlotNode> node) noexcept {
+        assert(bucket_count_ > 0);
+        const size_t idx = BucketIndex(node->hash, bucket_count_ - 1);
+        SlotNode& ref = *node;
+        node->next.reset(buckets[idx]);
+        buckets[idx] = node.release();
+        ++count;
+        return ref;
+    }
+
+    SlotNode& EmplaceUnique(std::string_view key, size_t hash) {
+        if (bucket_count_ == 0) {
+            buckets = std::make_unique<SlotNode*[]>(16);
+            bucket_count_ = 16;
+        }
+        return InsertNode(std::make_unique<SlotNode>(key, hash));
+    }
+
+    [[nodiscard]] std::unique_ptr<SlotNode> EraseNodeMixed(
+        const SlotNode* target, size_t mixed_hash) noexcept {
+        if (bucket_count_ == 0) {
+            return nullptr;
+        }
+        const size_t idx = mixed_hash & (bucket_count_ - 1);
+        SlotNode* prev = nullptr;
+        for (SlotNode* cur = buckets[idx]; cur != nullptr;
+             prev = cur, cur = cur->next.get()) {
+            if (cur == target) {
+                if (prev == nullptr) {
+                    buckets[idx] = cur->next.release();
+                } else {
+                    (void)prev->next.release();
+                    prev->next = std::move(cur->next);
+                }
+                --count;
+                return std::unique_ptr<SlotNode>(cur);
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] std::unique_ptr<SlotNode> EraseNode(
+        const SlotNode* target) noexcept {
+        return EraseNodeMixed(target, MixHash(target->hash));
+    }
+
+    void RehashSync(size_t new_bucket_capacity, SlotTable& dead) {
+        const size_t cap = NextPowerOfTwo(new_bucket_capacity);
+        auto new_buckets = std::make_unique<SlotNode*[]>(cap);
+        const size_t mask = cap - 1;
+        for (size_t i = 0; i < bucket_count_; ++i) {
+            SlotNode* cur = buckets[i];
+            buckets[i] = nullptr;
+            while (cur != nullptr) {
+                std::unique_ptr<SlotNode> node(cur);
+                cur = node->next.release();
+                const size_t idx = BucketIndex(node->hash, mask);
+                node->next.reset(new_buckets[idx]);
+                new_buckets[idx] = node.release();
+            }
+        }
+        dead.buckets = std::move(buckets);
+        dead.bucket_count_ = 0;
+        dead.count = 0;
+        buckets = std::move(new_buckets);
+        bucket_count_ = cap;
+    }
+
+    template <typename Fn>
+    void ForEachNode(Fn&& fn) {
+        for (size_t i = 0; i < bucket_count_; ++i) {
+            for (SlotNode* node = buckets[i]; node != nullptr;
+                 node = node->next.get()) {
+                fn(*node);
+            }
+        }
+    }
+
+    template <typename Fn>
+    void ForEachNode(Fn&& fn) const {
+        for (size_t i = 0; i < bucket_count_; ++i) {
+            for (const SlotNode* node = buckets[i]; node != nullptr;
+                 node = node->next.get()) {
+                fn(*node);
+            }
+        }
+    }
+};
+
+// One of a route's stripes: 2 cache lines (128B on x86-64 glibc/libstdc++),
+// with CL 0 holding `lock` + control state and CL 1 holding `slots` +
+// `rehash_old` + `rehash_idx`. Growth and shrink allocate the target bucket
+// array outside `lock` and migrate up to kRehashStep cached-hash nodes per op.
+struct alignas(64) Stripe {
+    static constexpr size_t kMinIncrementalBucketCount = 1024;
+    static constexpr size_t kRehashStep = 16;
+    static constexpr size_t kMaxEmptyBucketVisits = kRehashStep * 4;
+    static constexpr uint16_t kLoadDenom = 1024;
+    static constexpr uint16_t kGrowLoadNumMin = 768;    // 0.75
+    static constexpr uint16_t kGrowLoadNumMax = 1004;   // ~0.98
+    static constexpr uint16_t kShrinkLoadNumMin = 192;  // 0.1875
+    static constexpr uint16_t kShrinkLoadNumMax = 256;  // 0.25
+    static constexpr uint8_t kOomBackoffOps = 64;
+
+    mutable std::shared_mutex lock;
+    uint16_t grow_load_num = 921;
+    uint16_t shrink_load_num = 256;
+    std::atomic<bool> rehash_preparing{false};
+    std::atomic<uint8_t> rehash_backoff{0};
+
+    alignas(64) SlotTable slots;
+    SlotTable rehash_old;
+    size_t rehash_idx = 0;
+
+    [[nodiscard]] bool HasOldTableLocked() const noexcept {
+        return rehash_old.bucket_count() > 0;
+    }
+    [[nodiscard]] bool EmptyLocked() const noexcept {
+        return slots.empty() && rehash_old.empty();
+    }
+    [[nodiscard]] size_t TotalSizeLocked() const noexcept {
+        return slots.size() + rehash_old.size();
+    }
+    [[nodiscard]] size_t TotalBucketCountLocked() const noexcept {
+        return slots.bucket_count() + rehash_old.bucket_count();
+    }
+
+    [[nodiscard]] SlotNode* FindLocked(PrehashedStringView key) const noexcept {
+        const size_t mixed = SlotTable::MixHash(key.hash);
+        if (rehash_old.empty()) [[likely]] {
+            return slots.FindMixed(key, mixed);
+        }
+        const SlotTable& first =
+            rehash_old.size() > slots.size() ? rehash_old : slots;
+        const SlotTable& second = &first == &slots ? rehash_old : slots;
+        SlotNode* node = first.FindMixed(key, mixed);
+        return node != nullptr ? node : second.FindMixed(key, mixed);
+    }
+
+    [[nodiscard]] SlotNode* FindLocked(std::string_view key) const noexcept {
+        return FindLocked(
+            PrehashedStringView{key, TransparentStringHash{}(key)});
+    }
+
+    [[nodiscard]] bool NeedsIncrementalGrowLocked() const noexcept {
+        const size_t buckets = slots.bucket_count();
+        return buckets >= kMinIncrementalBucketCount &&
+               (slots.size() + 1) * kLoadDenom >=
+                   buckets * static_cast<size_t>(grow_load_num);
+    }
+
+    [[nodiscard]] bool NeedsIncrementalShrinkLocked() const noexcept {
+        static_assert(
+            kShrinkMinBucketCount >= kMinIncrementalBucketCount,
+            "Shrink floor must stay at or above the incremental threshold");
+        const size_t buckets = slots.bucket_count();
+        return buckets > kShrinkMinBucketCount &&
+               slots.size() * kLoadDenom <
+                   buckets * static_cast<size_t>(shrink_load_num);
+    }
+
+    [[nodiscard]] bool ConsumeRehashBackoffLocked() noexcept {
+        const uint8_t backoff = rehash_backoff.load(std::memory_order_relaxed);
+        if (backoff == 0) [[likely]] {
+            return false;
+        }
+        rehash_backoff.store(static_cast<uint8_t>(backoff - 1),
+                             std::memory_order_relaxed);
+        return true;
+    }
+
+    // Reserve buckets for both live entries and worst-case writes arriving
+    // while `MigrateStepLocked` scans empty buckets in `rehash_old`.
+    [[nodiscard]] static size_t ShrinkTargetBuckets(
+        size_t size, size_t old_buckets) noexcept {
+        return SlotTable::NextPowerOfTwo(
+            std::max(size * 2, size + old_buckets / kMaxEmptyBucketVisits));
+    }
+
+    void MigrateStepLocked(SlotTable& dead) noexcept {
+        if (!HasOldTableLocked()) [[likely]] {
+            return;
+        }
+        size_t moved = 0;
+        size_t empty_visits = 0;
+        const size_t old_cap = rehash_old.bucket_count();
+        while (moved < kRehashStep && !rehash_old.empty() &&
+               rehash_idx < old_cap) {
+            SlotNode*& chain = rehash_old.buckets[rehash_idx];
+            if (chain == nullptr) {
+                ++rehash_idx;
+                if (++empty_visits >= kMaxEmptyBucketVisits) {
+                    break;
+                }
+                continue;
+            }
+            std::unique_ptr<SlotNode> node(chain);
+            chain = node->next.release();
+            if (chain == nullptr) {
+                ++rehash_idx;
+            }
+            --rehash_old.count;
+            slots.InsertNode(std::move(node));
+            ++moved;
+        }
+        if (rehash_old.empty()) {
+            rehash_idx = 0;
+            dead = std::move(rehash_old);
+        }
+    }
+
+    // Allocates `target_buckets` outside `lock`, re-locks, and installs the new
+    // table if `accept(next)` holds. Always returns with `lock` held.
+    template <typename AcceptFn>
+    void PrepareIncrementalRehashLocked(
+        std::unique_lock<std::shared_mutex>& lock, size_t target_buckets,
+        SlotTable& dead_next, AcceptFn&& accept) noexcept {
+        if (HasOldTableLocked() ||
+            rehash_preparing.load(std::memory_order_acquire) ||
+            ConsumeRehashBackoffLocked()) {
+            return;
+        }
+        // Only exclusive lock holders transition `rehash_preparing`
+        // false->true.
+        rehash_preparing.store(true, std::memory_order_relaxed);
+        struct PreparingGuard {
+            std::atomic<bool>& flag;
+            ~PreparingGuard() { flag.store(false, std::memory_order_release); }
+        } guard{rehash_preparing};
+
+        lock.unlock();
+        SlotTable next;
+        bool prepared = false;
+        try {
+            next = SlotTable(target_buckets);
+            prepared = true;
+        } catch (const std::bad_alloc&) {
+            try {
+                LOG_EVERY_N(WARNING, 100)
+                    << "ObjectRoute incremental rehash skipped after OOM "
+                       "(target_buckets="
+                    << target_buckets << ")";
+            } catch (...) {
+            }
+        }
+        lock.lock();
+
+        if (!prepared) {
+            rehash_backoff.store(kOomBackoffOps, std::memory_order_relaxed);
+        } else if (!HasOldTableLocked() && accept(next)) {
+            rehash_old = std::move(slots);
+            rehash_idx = 0;
+            slots = std::move(next);
+            MigrateStepLocked(dead_next);
+        } else {
+            dead_next = std::move(next);
+        }
+    }
+
+    // Sampled non-blocking migration on read paths (1 in 8 migrating reads per
+    // thread) to drain read-only stripes without `trywrlock` RFO ping-pong.
+    void MaybeMigrateOnRead() noexcept {
+        thread_local uint32_t read_migrate_tick = 0;
+        if ((++read_migrate_tick & 7u) != 0) {
+            return;
+        }
+        SlotTable dead_old;
+        std::unique_lock<std::shared_mutex> ulock(lock, std::try_to_lock);
+        if (ulock.owns_lock()) {
+            MigrateStepLocked(dead_old);
+        }
+    }
+
+    [[nodiscard]] std::unique_ptr<SlotNode> EraseNodeLocked(
+        const SlotNode* target) noexcept {
+        const size_t mixed = SlotTable::MixHash(target->hash);
+        if (rehash_old.empty()) [[likely]] {
+            if (auto victim = slots.EraseNodeMixed(target, mixed)) {
+                return victim;
+            }
+        } else {
+            SlotTable& first =
+                rehash_old.size() > slots.size() ? rehash_old : slots;
+            SlotTable& second = &first == &slots ? rehash_old : slots;
+            if (auto victim = first.EraseNodeMixed(target, mixed)) {
+                return victim;
+            }
+            if (auto victim = second.EraseNodeMixed(target, mixed)) {
+                return victim;
+            }
+        }
+        LOG(FATAL) << "SlotHandle::reset could not find slot in stripe";
+        return nullptr;
+    }
+
+    template <typename Fn>
+    void ForEachNodeLocked(Fn&& fn) {
+        slots.ForEachNode(fn);
+        if (!rehash_old.empty()) {
+            rehash_old.ForEachNode(fn);
+        }
+    }
+
+    template <typename Fn>
+    void ForEachNodeLocked(Fn&& fn) const {
+        slots.ForEachNode(fn);
+        if (!rehash_old.empty()) {
+            rehash_old.ForEachNode(fn);
+        }
+    }
+};
+#if defined(__GLIBCXX__) && defined(__GLIBC__) && defined(__x86_64__)
+static_assert(
+    sizeof(Stripe) == 128,
+    "Stripe must stay packed in two cache lines (128B) on glibc/libstdc++ x64");
+#endif
 
 // A counted hold on a slot. A slot that holds no object stays in the route's
 // map while any handle holds it, so a holder can still lock it; the release of
@@ -242,22 +663,24 @@ struct alignas(64) Stripe {
 class SlotHandle {
    public:
     SlotHandle() = default;
-    SlotHandle(Stripe& stripe, KeySlot& slot) noexcept
-        : stripe_(&stripe), slot_(&slot) {
-        slot.state_.fetch_add(1, std::memory_order_relaxed);
+    SlotHandle(Stripe& stripe, SlotNode& node) noexcept
+        : stripe_(&stripe), node_(&node) {
+        node.slot.state_.fetch_add(1, std::memory_order_relaxed);
     }
     SlotHandle(SlotHandle&& other) noexcept
         : stripe_(std::exchange(other.stripe_, nullptr)),
-          slot_(std::exchange(other.slot_, nullptr)) {}
+          node_(std::exchange(other.node_, nullptr)) {}
     SlotHandle(const SlotHandle&) = delete;
     SlotHandle& operator=(const SlotHandle&) = delete;
     SlotHandle& operator=(SlotHandle&&) = delete;
     ~SlotHandle() { reset(); }
 
-    KeySlot* get() const noexcept { return slot_; }
-    KeySlot& operator*() const noexcept { return *slot_; }
-    KeySlot* operator->() const noexcept { return slot_; }
-    explicit operator bool() const noexcept { return slot_ != nullptr; }
+    KeySlot* get() const noexcept {
+        return node_ == nullptr ? nullptr : &node_->slot;
+    }
+    KeySlot& operator*() const noexcept { return node_->slot; }
+    KeySlot* operator->() const noexcept { return &node_->slot; }
+    explicit operator bool() const noexcept { return node_ != nullptr; }
 
     // Lets go of the slot, and drops it from the map when this was its last
     // handle and it holds no object. That takes the stripe lock and destroys
@@ -267,15 +690,16 @@ class SlotHandle {
 
    private:
     Stripe* stripe_ = nullptr;
-    KeySlot* slot_ = nullptr;
+    SlotNode* node_ = nullptr;
 };
 
 inline void SlotHandle::reset() noexcept {
-    if (slot_ == nullptr) {
+    if (node_ == nullptr) {
         return;
     }
     Stripe* const stripe = std::exchange(stripe_, nullptr);
-    KeySlot* const slot = std::exchange(slot_, nullptr);
+    SlotNode* const node = std::exchange(node_, nullptr);
+    KeySlot* const slot = &node->slot;
     // Anything but a sole holder of an empty slot only counts down. The
     // compare-exchange decides on the value it replaces, so an object
     // published or torn down by another holder meanwhile is not missed.
@@ -292,15 +716,43 @@ inline void SlotHandle::reset() noexcept {
     // waited is seen in the count, so the slot goes only if it is still the
     // last. Until then this handle keeps it alive. The acquire orders the
     // other holders' accesses before the slot is destroyed.
+    // Declared before `lock` so the erased node and any retired or unused
+    // bucket arrays are freed after `lock` is released.
+    std::unique_ptr<SlotNode> erased_node;
+    SlotTable dead_old;
+    SlotTable dead_next;
     std::unique_lock<std::shared_mutex> lock(stripe->lock);
     if (slot->state_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        stripe->slots.erase(stripe->slots.find(slot->key()));
+        erased_node = stripe->EraseNodeLocked(node);
+        stripe->MigrateStepLocked(dead_old);
         // erase() never gives bucket memory back, so a stripe that once held
         // far more slots than it does now would keep its high-water buckets
-        // for good. Rehashing moves no node, so the slots guards point at stay
-        // put; only map iterators, which a cursor holds under the shared
-        // stripe lock, are invalidated.
-        ShrinkBucketsIfSparse(stripe->slots);
+        // for good. Reclaim empty tables > 16 buckets directly (avoiding
+        // 0 <-> 1 churn at 16 buckets), or shrink larger sparse tables
+        // incrementally with out-of-lock bucket allocation.
+        if (!stripe->HasOldTableLocked()) {
+            if (stripe->slots.empty()) {
+                if (stripe->slots.bucket_count() > 16) {
+                    dead_next = std::move(stripe->slots);
+                }
+            } else if (stripe->NeedsIncrementalShrinkLocked()) {
+                const size_t target = Stripe::ShrinkTargetBuckets(
+                    stripe->slots.size(), stripe->slots.bucket_count());
+                if (target < stripe->slots.bucket_count()) {
+                    stripe->PrepareIncrementalRehashLocked(
+                        lock, target, dead_next, [&](const SlotTable& next) {
+                            return stripe->NeedsIncrementalShrinkLocked() &&
+                                   !stripe->slots.empty() &&
+                                   next.bucket_count() <
+                                       stripe->slots.bucket_count() &&
+                                   next.bucket_count() >=
+                                       Stripe::ShrinkTargetBuckets(
+                                           stripe->slots.size(),
+                                           stripe->slots.bucket_count());
+                        });
+                }
+            }
+        }
     }
 }
 
@@ -430,17 +882,43 @@ class Guard {
 
 class ObjectRoute {
    public:
-    // A stripe's map rehashes under its exclusive lock, which stalls every
-    // reader of the stripe, and a batch read touches every stripe. Many
-    // small stripes keep each stall short.
+    // Partitioning slots across 1024 cacheline-aligned stripes spreads lock
+    // contention across concurrent reads/writes and keeps each stripe's table
+    // small; once a stripe grows past kMinIncrementalBucketCount it also
+    // rehashes incrementally with staggered per-stripe thresholds.
     static constexpr size_t kStripeCount = 1024;
+    static_assert(kStripeCount >= 2 && (kStripeCount & (kStripeCount - 1)) == 0,
+                  "kStripeCount must be a power of two >= 2");
 
     // `observer`, when set, outlives the route; it hears of read releases
     // only when `report_reads` is set.
     explicit ObjectRoute(RouteObserver* observer = nullptr,
                          bool report_reads = false)
         : observer_(observer),
-          report_reads_(observer != nullptr && report_reads) {}
+          report_reads_(observer != nullptr && report_reads) {
+        constexpr size_t kGrowSpread =
+            Stripe::kGrowLoadNumMax - Stripe::kGrowLoadNumMin;
+        constexpr size_t kShrinkSpread =
+            Stripe::kShrinkLoadNumMax - Stripe::kShrinkLoadNumMin;
+        constexpr int kStripeBits = std::countr_zero(kStripeCount);
+        auto reverse_stripe_bits = [](size_t x) noexcept {
+            size_t r = 0;
+            for (int b = 0; b < kStripeBits; ++b) {
+                r = (r << 1) | (x & 1u);
+                x >>= 1;
+            }
+            return r;
+        };
+        for (size_t i = 0; i < kStripeCount; ++i) {
+            const size_t rank = reverse_stripe_bits(i);
+            stripes_[i].grow_load_num = static_cast<uint16_t>(
+                Stripe::kGrowLoadNumMin +
+                (rank * kGrowSpread) / (kStripeCount - 1));
+            stripes_[i].shrink_load_num = static_cast<uint16_t>(
+                Stripe::kShrinkLoadNumMin +
+                (rank * kShrinkSpread) / (kStripeCount - 1));
+        }
+    }
     ObjectRoute(const ObjectRoute&) = delete;
     ObjectRoute& operator=(const ObjectRoute&) = delete;
 
@@ -779,19 +1257,41 @@ class ObjectRoute::Cursor {
                 AssertNotInCursor();
                 stripe_lock_ = std::shared_lock<std::shared_mutex>(stripe.lock);
                 ++cursor_stripes_;
-                slot_it_ = stripe.slots.begin();
+                in_old_map_ = false;
+                bucket_idx_ = 0;
+                node_ = nullptr;
             }
-            while (slot_it_ != stripe.slots.end()) {
-                KeySlot& slot = (slot_it_++)->second;
-                Lock lock(slot.mutex_, std::try_to_lock);
-                if (!lock.owns_lock()) {
-                    deferred_.emplace_back(stripe, slot);
+            while (true) {
+                const SlotTable& current_map =
+                    in_old_map_ ? stripe.rehash_old : stripe.slots;
+                const size_t cap = current_map.bucket_count();
+                while (true) {
+                    while (node_ == nullptr && bucket_idx_ < cap) {
+                        node_ = current_map.buckets[bucket_idx_++];
+                    }
+                    if (node_ == nullptr) {
+                        break;
+                    }
+                    SlotNode* cur_node = node_;
+                    node_ = node_->next.get();
+                    KeySlot& slot = cur_node->slot;
+                    Lock lock(slot.mutex_, std::try_to_lock);
+                    if (!lock.owns_lock()) {
+                        deferred_.emplace_back(stripe, *cur_node);
+                        continue;
+                    }
+                    if (slot.record_.has_value()) {
+                        Stand(slot, std::move(lock));
+                        return;
+                    }
+                }
+                if (!in_old_map_ && !stripe.rehash_old.empty()) [[unlikely]] {
+                    in_old_map_ = true;
+                    bucket_idx_ = stripe.rehash_idx;
+                    node_ = nullptr;
                     continue;
                 }
-                if (slot.record_.has_value()) {
-                    Stand(slot, std::move(lock));
-                    return;
-                }
+                break;
             }
             UnlockStripe();
         }
@@ -840,8 +1340,11 @@ class ObjectRoute::Cursor {
     const ObjectRoute& route_;
     size_t stripe_ = 0;
     std::shared_lock<std::shared_mutex> stripe_lock_;
-    // The next slot to try in the stripe held.
-    typename SlotMap::iterator slot_it_;
+    // The next bucket/node to try in the stripe held.
+    size_t bucket_idx_ = 0;
+    SlotNode* node_ = nullptr;
+    // Whether the cursor is currently walking `stripe.rehash_old`.
+    bool in_old_map_ = false;
     // Slots that were busy when the cursor passed their stripe; the handles
     // keep them in the map until the cursor has visited them all.
     std::vector<SlotHandle> deferred_;
@@ -866,13 +1369,13 @@ inline ObjectRoute::~ObjectRoute() {
         LOG(FATAL) << "ObjectRoute destroyed under an open cursor";
     }
     for (const Stripe& stripe : stripes_) {
-        for (const auto& [key, slot] : stripe.slots) {
-            if ((slot.state_.load(std::memory_order_relaxed) &
+        stripe.ForEachNodeLocked([](const SlotNode& node) {
+            if ((node.slot.state_.load(std::memory_order_relaxed) &
                  ~KeySlot::kOccupied) != 0) {
-                LOG(FATAL) << "ObjectRoute destroyed while key " << key
+                LOG(FATAL) << "ObjectRoute destroyed while key " << node.key
                            << " is still held";
             }
-        }
+        });
     }
 #endif
 }
@@ -881,23 +1384,84 @@ inline SlotHandle ObjectRoute::FindSlot(std::string_view key) const {
     AssertNotInCursor();
     const size_t hash = TransparentStringHash{}(key);
     Stripe& stripe = stripes_[StripeIndexFromHash(hash)];
-    std::shared_lock<std::shared_mutex> lock(stripe.lock);
-    const auto it = stripe.slots.find(PrehashedStringView{key, hash});
-    return it == stripe.slots.end() ? SlotHandle()
-                                    : SlotHandle(stripe, it->second);
+    bool has_old = false;
+    SlotHandle handle = [&]() {
+        std::shared_lock<std::shared_mutex> lock(stripe.lock);
+        has_old = stripe.HasOldTableLocked();
+        SlotNode* node = stripe.FindLocked(PrehashedStringView{key, hash});
+        return node == nullptr ? SlotHandle() : SlotHandle(stripe, *node);
+    }();
+    if (has_old) [[unlikely]] {
+        stripe.MaybeMigrateOnRead();
+    }
+    return handle;
 }
 
 inline SlotHandle ObjectRoute::FindOrCreateSlot(std::string_view key) {
-    if (SlotHandle slot = FindSlot(key)) {
-        return slot;
+    AssertNotInCursor();
+    const size_t hash = TransparentStringHash{}(key);
+    Stripe& stripe = stripes_[StripeIndexFromHash(hash)];
+    const PrehashedStringView prehashed{key, hash};
+    bool has_old = false;
+    {
+        std::shared_lock<std::shared_mutex> lock(stripe.lock);
+        has_old = stripe.HasOldTableLocked();
+        if (SlotNode* node = stripe.FindLocked(prehashed)) {
+            SlotHandle handle(stripe, *node);
+            lock.unlock();
+            if (has_old) [[unlikely]] {
+                stripe.MaybeMigrateOnRead();
+            }
+            return handle;
+        }
     }
-    Stripe& stripe = StripeOf(key);
+
+    // Declared before `lock` so any retired or unused bucket arrays are freed
+    // after `lock` is released.
+    SlotTable dead_old;
+    SlotTable dead_next;
+    SlotTable dead_sync;
     std::unique_lock<std::shared_mutex> lock(stripe.lock);
-    const auto [it, created] = stripe.slots.try_emplace(std::string(key));
-    if (created) {
-        it->second.key_ = &it->first;
+    stripe.MigrateStepLocked(dead_old);
+    if (SlotNode* node = stripe.FindLocked(prehashed)) {
+        return SlotHandle(stripe, *node);
     }
-    return SlotHandle(stripe, it->second);
+
+    if (!stripe.HasOldTableLocked() && stripe.NeedsIncrementalGrowLocked()) {
+        const size_t target = SlotTable::NextPowerOfTwo(std::max<size_t>(
+            stripe.slots.bucket_count() * 2, stripe.slots.size() * 2 + 1));
+        stripe.PrepareIncrementalRehashLocked(
+            lock, target, dead_next, [&](const SlotTable& next) {
+                return stripe.NeedsIncrementalGrowLocked() &&
+                       next.bucket_count() > stripe.slots.bucket_count() &&
+                       next.bucket_count() >= stripe.slots.size();
+            });
+        // Check again after releasing and re-acquiring `lock`.
+        if (SlotNode* node = stripe.FindLocked(prehashed)) {
+            return SlotHandle(stripe, *node);
+        }
+    }
+
+    // Below kMinIncrementalBucketCount, synchronous rehash touches <1024
+    // cached-hash nodes (~few us) and frees the old bucket array outside
+    // `lock`. Stagger >= 256-bucket synchronous grows with `grow_load_num` too.
+    const size_t cur_buckets = stripe.slots.bucket_count();
+    if (!stripe.HasOldTableLocked() && cur_buckets > 0 &&
+        cur_buckets < Stripe::kMinIncrementalBucketCount) {
+        const bool need_sync_grow =
+            cur_buckets >= 256
+                ? (stripe.slots.size() + 1) * Stripe::kLoadDenom >=
+                      cur_buckets * static_cast<size_t>(stripe.grow_load_num)
+                : (stripe.slots.size() + 1 > cur_buckets);
+        if (need_sync_grow) {
+            stripe.slots.RehashSync(
+                std::max<size_t>(cur_buckets * 2, stripe.slots.size() * 2),
+                dead_sync);
+        }
+    }
+
+    SlotNode& created_node = stripe.slots.EmplaceUnique(key, hash);
+    return SlotHandle(stripe, created_node);
 }
 
 template <LockMode kMode>
@@ -925,19 +1489,19 @@ void ObjectRoute::ReadKeyInLockedStripe(Stripe& stripe, size_t index,
                                         PrehashedStringView key,
                                         std::vector<DeferredRead>& deferred,
                                         OnHit& on_hit) {
-    const auto it = stripe.slots.find(key);
-    if (it == stripe.slots.end()) {
+    SlotNode* node = stripe.FindLocked(key);
+    if (node == nullptr) {
         return;
     }
-    KeySlot& slot = it->second;
-    std::shared_lock<std::shared_mutex> slot_lock(slot.mutex_,
+    KeySlot* slot = &node->slot;
+    std::shared_lock<std::shared_mutex> slot_lock(slot->mutex_,
                                                   std::try_to_lock);
     if (!slot_lock.owns_lock()) [[unlikely]] {
-        deferred.push_back({index, SlotHandle(stripe, slot)});
+        deferred.push_back({index, SlotHandle(stripe, *node)});
         return;
     }
-    if (slot.record_.has_value()) {
-        on_hit(index, slot.record_->metadata);
+    if (slot->record_.has_value()) {
+        on_hit(index, slot->record_->metadata);
     }
 }
 
@@ -961,9 +1525,16 @@ void ObjectRoute::BatchReadDirect(std::span<const std::string> keys,
     for (size_t i = 0; i < keys.size(); ++i) {
         const size_t hash = TransparentStringHash{}(keys[i]);
         Stripe& stripe = stripes_[StripeIndexFromHash(hash)];
-        std::shared_lock<std::shared_mutex> stripe_lock(stripe.lock);
-        ReadKeyInLockedStripe(stripe, i, PrehashedStringView{keys[i], hash},
-                              deferred, on_hit);
+        bool has_old = false;
+        {
+            std::shared_lock<std::shared_mutex> stripe_lock(stripe.lock);
+            has_old = stripe.HasOldTableLocked();
+            ReadKeyInLockedStripe(stripe, i, PrehashedStringView{keys[i], hash},
+                                  deferred, on_hit);
+        }
+        if (has_old) [[unlikely]] {
+            stripe.MaybeMigrateOnRead();
+        }
     }
     if (!deferred.empty()) [[unlikely]] {
         ResolveDeferredReads(deferred, on_hit);
@@ -1019,22 +1590,28 @@ void ObjectRoute::BatchReadGrouped(std::span<const std::string> keys,
             continue;
         }
         Stripe& stripe = stripes_[s];
-        std::shared_lock<std::shared_mutex> stripe_lock(stripe.lock);
-        if (stripe.slots.empty()) {
-            continue;
-        }
-
-        const uint32_t begin = offsets[s];
-        const uint32_t end = begin + counts[s];
-        for (uint32_t pos = begin; pos < end; ++pos) {
-            if (pos + 2 < end) {
-                __builtin_prefetch(&keys[scratch.grouped[pos + 2].index], 0, 1);
+        bool has_old = false;
+        {
+            std::shared_lock<std::shared_mutex> stripe_lock(stripe.lock);
+            has_old = stripe.HasOldTableLocked();
+            if (!stripe.EmptyLocked()) {
+                const uint32_t begin = offsets[s];
+                const uint32_t end = begin + counts[s];
+                for (uint32_t pos = begin; pos < end; ++pos) {
+                    if (pos + 2 < end) {
+                        __builtin_prefetch(
+                            &keys[scratch.grouped[pos + 2].index], 0, 1);
+                    }
+                    const HashedKeyIndex& entry = scratch.grouped[pos];
+                    ReadKeyInLockedStripe(
+                        stripe, entry.index,
+                        PrehashedStringView{keys[entry.index], entry.hash},
+                        deferred, on_hit);
+                }
             }
-            const HashedKeyIndex& entry = scratch.grouped[pos];
-            ReadKeyInLockedStripe(
-                stripe, entry.index,
-                PrehashedStringView{keys[entry.index], entry.hash}, deferred,
-                on_hit);
+        }
+        if (has_old) [[unlikely]] {
+            stripe.MaybeMigrateOnRead();
         }
     }
 

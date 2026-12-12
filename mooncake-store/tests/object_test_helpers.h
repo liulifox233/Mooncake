@@ -55,7 +55,7 @@ struct ObjectRouteTestPeer {
         size_t count = 0;
         for (const auto& stripe : route.stripes_) {
             std::shared_lock<std::shared_mutex> lock(stripe.lock);
-            count += stripe.slots.size();
+            count += stripe.TotalSizeLocked();
         }
         return count;
     }
@@ -66,12 +66,81 @@ struct ObjectRouteTestPeer {
         return route::ObjectRoute::StripeIndex(key);
     }
 
-    // The bucket count of one stripe's map.
+    // The bucket count of one stripe's active (plus migrating) maps.
     static size_t StripeBucketCount(const route::ObjectRoute& route,
                                     size_t stripe_idx) {
         const route::Stripe& stripe = route.stripes_[stripe_idx];
         std::shared_lock<std::shared_mutex> lock(stripe.lock);
+        return stripe.TotalBucketCountLocked();
+    }
+
+    // Number of entries remaining in a stripe's migrating old map.
+    static size_t StripeMigratingCount(const route::ObjectRoute& route,
+                                       size_t stripe_idx) {
+        const route::Stripe& stripe = route.stripes_[stripe_idx];
+        std::shared_lock<std::shared_mutex> lock(stripe.lock);
+        return stripe.rehash_old.size();
+    }
+
+    // Whether a stripe currently holds a migrating old bucket array.
+    static bool StripeHasOldTable(const route::ObjectRoute& route,
+                                  size_t stripe_idx) {
+        const route::Stripe& stripe = route.stripes_[stripe_idx];
+        std::shared_lock<std::shared_mutex> lock(stripe.lock);
+        return stripe.HasOldTableLocked();
+    }
+
+    // Active (new) table bucket count of a stripe.
+    static size_t StripeActiveBucketCount(const route::ObjectRoute& route,
+                                          size_t stripe_idx) {
+        const route::Stripe& stripe = route.stripes_[stripe_idx];
+        std::shared_lock<std::shared_mutex> lock(stripe.lock);
         return stripe.slots.bucket_count();
+    }
+
+    // Returns the last key (highest bucket index) currently residing in a
+    // stripe's migrating old table, or std::nullopt if none.
+    static std::optional<std::string> LastMigratingKey(
+        const route::ObjectRoute& route, size_t stripe_idx) {
+        const route::Stripe& stripe = route.stripes_[stripe_idx];
+        std::shared_lock<std::shared_mutex> lock(stripe.lock);
+        std::optional<std::string> found;
+        stripe.rehash_old.ForEachNode(
+            [&](const route::SlotNode& node) { found = node.key; });
+        return found;
+    }
+
+    // Whether `key` currently resides in the stripe's migrating old table.
+    static bool IsKeyInOldTable(const route::ObjectRoute& route,
+                                std::string_view key) {
+        const route::Stripe& stripe = route.StripeOf(key);
+        const size_t hash = TransparentStringHash{}(key);
+        std::shared_lock<std::shared_mutex> lock(stripe.lock);
+        return stripe.rehash_old.Find(PrehashedStringView{key, hash}) !=
+               nullptr;
+    }
+
+    // All keys currently residing in a stripe's migrating old table.
+    static std::vector<std::string> MigratingKeys(
+        const route::ObjectRoute& route, size_t stripe_idx) {
+        const route::Stripe& stripe = route.stripes_[stripe_idx];
+        std::shared_lock<std::shared_mutex> lock(stripe.lock);
+        std::vector<std::string> keys;
+        stripe.rehash_old.ForEachNode(
+            [&](const route::SlotNode& node) { keys.push_back(node.key); });
+        return keys;
+    }
+
+    // Per-stripe growth threshold numerator (out of Stripe::kLoadDenom).
+    static uint16_t StripeGrowLoadNum(const route::ObjectRoute& route,
+                                      size_t stripe_idx) {
+        return route.stripes_[stripe_idx].grow_load_num;
+    }
+
+    // Per-stripe shrink threshold numerator (out of Stripe::kLoadDenom).
+    static uint16_t StripeShrinkLoadNum(const route::ObjectRoute& route,
+                                        size_t stripe_idx) {
+        return route.stripes_[stripe_idx].shrink_load_num;
     }
 
     // A handle on `key`'s slot, empty when the route has none. Holding it
@@ -106,9 +175,9 @@ struct ObjectRouteTestPeer {
     static route::SlotHandle SlotRefLocked(const route::ObjectRoute& route,
                                            std::string_view key) {
         route::Stripe& stripe = route.StripeOf(key);
-        const auto it = stripe.slots.find(key);
-        return it == stripe.slots.end() ? route::SlotHandle()
-                                        : route::SlotHandle(stripe, it->second);
+        route::SlotNode* node = stripe.FindLocked(key);
+        return node == nullptr ? route::SlotHandle()
+                               : route::SlotHandle(stripe, *node);
     }
 
     // Drops every grouped object's membership from the group index, leaving
@@ -120,9 +189,9 @@ struct ObjectRouteTestPeer {
         std::vector<route::SlotHandle> slots;
         for (auto& stripe : route.stripes_) {
             std::shared_lock<std::shared_mutex> lock(stripe.lock);
-            for (auto& entry : stripe.slots) {
-                slots.emplace_back(stripe, entry.second);
-            }
+            stripe.ForEachNodeLocked([&](route::SlotNode& node) {
+                slots.emplace_back(stripe, node);
+            });
         }
         for (const auto& slot : slots) {
             std::unique_lock<std::shared_mutex> lock(slot->mutex_);

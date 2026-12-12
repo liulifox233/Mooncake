@@ -8,6 +8,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <future>
+#include <latch>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -15,6 +17,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -1462,6 +1465,631 @@ TEST(ObjectRouteTest, BatchReadNotifiesObserverWhenReportReadsEnabled) {
     route.BatchRead(keys, [&](size_t, const ObjectMetadata&) { ++hits; });
     EXPECT_EQ(hits, 3);
     EXPECT_EQ(observer.read_releases.load(), 3);
+}
+
+std::vector<std::string> CollectKeysInStripe(size_t stripe,
+                                             std::string_view prefix,
+                                             size_t count) {
+    std::vector<std::string> keys;
+    keys.reserve(count);
+    for (size_t i = 0; keys.size() < count; ++i) {
+        std::string key = std::string(prefix) + std::to_string(i);
+        if (ObjectRouteTestPeer::StripeIndex(key) == stripe) {
+            keys.push_back(std::move(key));
+        }
+    }
+    return keys;
+}
+
+TEST(ObjectRouteTest, IncrementalRehashPreservesSlotAddressesAndVisibility) {
+    ObjectRoute route;
+    const size_t stripe = ObjectRouteTestPeer::StripeIndex("inc_rehash_0");
+    const auto keys = CollectKeysInStripe(stripe, "inc_rehash_", 2200);
+
+    // Track exact KeySlot* and const std::string* addresses before migration.
+    std::unordered_map<std::string,
+                       std::pair<const route::KeySlot*, const std::string*>>
+        recorded_addrs;
+    bool observed_grow_migration = false;
+
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_NE(PublishObject(route, keys[i]), 0u);
+        auto guard = route.Read(keys[i]);
+        ASSERT_TRUE(guard.has_value());
+        recorded_addrs.emplace(keys[i],
+                               std::make_pair(&guard->slot(), &guard->key()));
+
+        if (!observed_grow_migration &&
+            ObjectRouteTestPeer::StripeMigratingCount(route, stripe) > 0) {
+            observed_grow_migration = true;
+
+            // Mid-migration: Read, BatchRead, and ReadCursor must see every
+            // inserted key exactly once with unchanged slot/key addresses.
+            std::vector<std::string> inserted(keys.begin(),
+                                              keys.begin() + i + 1);
+            std::vector<int> batch_hits(inserted.size(), 0);
+            route.BatchRead(inserted, [&](size_t idx, const ObjectMetadata&) {
+                ++batch_hits[idx];
+            });
+            for (size_t j = 0; j < inserted.size(); ++j) {
+                EXPECT_EQ(batch_hits[j], 1) << "key=" << inserted[j];
+            }
+
+            std::unordered_map<std::string, int> cursor_seen;
+            for (auto object : route.ReadCursor()) {
+                ++cursor_seen[object.key()];
+            }
+            EXPECT_EQ(cursor_seen.size(), inserted.size());
+            for (const auto& [k, count] : cursor_seen) {
+                EXPECT_EQ(count, 1) << "key=" << k;
+            }
+
+            // Re-acquiring WriteKey on an existing key at the tail of
+            // rehash_old hits the shared-lock fast path (plus sampled
+            // MaybeMigrateOnRead) and returns the exact same slot.
+            ASSERT_GT(ObjectRouteTestPeer::StripeMigratingCount(route, stripe),
+                      route::Stripe::kRehashStep);
+            const auto migrating_key =
+                ObjectRouteTestPeer::LastMigratingKey(route, stripe);
+            ASSERT_TRUE(migrating_key.has_value());
+            ASSERT_TRUE(
+                ObjectRouteTestPeer::IsKeyInOldTable(route, *migrating_key));
+            const size_t slots_before = ObjectRouteTestPeer::SlotCount(route);
+            {
+                auto existing = route.WriteKey(*migrating_key);
+                EXPECT_TRUE(existing.has_object());
+                EXPECT_EQ(&existing.slot(),
+                          recorded_addrs.at(*migrating_key).first);
+                EXPECT_EQ(&existing.key(),
+                          recorded_addrs.at(*migrating_key).second);
+            }
+            EXPECT_TRUE(
+                ObjectRouteTestPeer::IsKeyInOldTable(route, *migrating_key));
+            EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), slots_before);
+        }
+    }
+
+    ASSERT_TRUE(observed_grow_migration);
+    EXPECT_EQ(route.ObjectCount(), keys.size());
+    EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), keys.size());
+
+    // Verify every slot and key address survived all growth migrations intact.
+    for (const auto& key : keys) {
+        auto guard = route.Read(key);
+        ASSERT_TRUE(guard.has_value()) << "missing key=" << key;
+        const auto& [expected_slot, expected_key] = recorded_addrs.at(key);
+        EXPECT_EQ(&guard->slot(), expected_slot);
+        EXPECT_EQ(&guard->key(), expected_key);
+    }
+
+    // Drain most keys to exercise incremental shrink while preserving the
+    // remaining entries and their addresses.
+    const size_t high_water =
+        ObjectRouteTestPeer::StripeBucketCount(route, stripe);
+    bool observed_shrink_migration = false;
+    constexpr size_t kKeep = 32;
+    for (size_t i = kKeep; i < keys.size(); ++i) {
+        ASSERT_TRUE(TearDownKey(route, keys[i]));
+        if (!observed_shrink_migration &&
+            ObjectRouteTestPeer::StripeMigratingCount(route, stripe) > 0) {
+            observed_shrink_migration = true;
+            // Verify a kept key is still readable mid-shrink.
+            auto guard = route.Read(keys[0]);
+            ASSERT_TRUE(guard.has_value());
+            EXPECT_EQ(&guard->slot(), recorded_addrs.at(keys[0]).first);
+        }
+    }
+
+    EXPECT_TRUE(observed_shrink_migration);
+    EXPECT_EQ(route.ObjectCount(), kKeep);
+    EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), kKeep);
+    EXPECT_LT(ObjectRouteTestPeer::StripeBucketCount(route, stripe),
+              high_water / 2);
+    for (size_t i = 0; i < kKeep; ++i) {
+        auto guard = route.Read(keys[i]);
+        ASSERT_TRUE(guard.has_value());
+        EXPECT_EQ(&guard->slot(), recorded_addrs.at(keys[i]).first);
+        EXPECT_EQ(&guard->key(), recorded_addrs.at(keys[i]).second);
+    }
+
+    // Draining the last remaining keys reclaims bucket memory completely
+    // (empty stripes with > 16 buckets drop directly to 0).
+    for (size_t i = 0; i < kKeep; ++i) {
+        ASSERT_TRUE(TearDownKey(route, keys[i]));
+    }
+    EXPECT_EQ(route.ObjectCount(), 0u);
+    EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), 0u);
+    EXPECT_EQ(ObjectRouteTestPeer::StripeBucketCount(route, stripe), 0u);
+}
+
+TEST(ObjectRouteTest,
+     ConcurrentWritersReadersAndCursorAcrossIncrementalRehash) {
+    ObjectRoute route;
+    // Concentrate keys into a single stripe to maximize concurrent
+    // rehash_preparing races, dual-table lookups, and migrations.
+    const size_t target_stripe = ObjectRouteTestPeer::StripeIndex("conc_0");
+    constexpr size_t kWriters = 4;
+    constexpr size_t kKeysPerWriter = 1500;
+    std::vector<std::vector<std::string>> writer_keys(kWriters);
+    for (size_t i = 0, total = 0; total < kWriters * kKeysPerWriter; ++i) {
+        std::string key = "conc_" + std::to_string(i);
+        if (ObjectRouteTestPeer::StripeIndex(key) == target_stripe) {
+            writer_keys[total % kWriters].push_back(std::move(key));
+            ++total;
+        }
+    }
+
+    // Publish an anchor key before concurrent migrations and verify its
+    // KeySlot* and key* addresses remain invariant after all growth rounds.
+    const std::string anchor_key = writer_keys[0][0];
+    ASSERT_NE(PublishObject(route, anchor_key), 0u);
+    const route::KeySlot* anchor_slot = nullptr;
+    const std::string* anchor_key_ptr = nullptr;
+    {
+        auto g = route.Read(anchor_key);
+        ASSERT_TRUE(g.has_value());
+        anchor_slot = &g->slot();
+        anchor_key_ptr = &g->key();
+    }
+
+    std::atomic<bool> stop{false};
+    std::atomic<size_t> reader_passes{0};
+    std::atomic<size_t> scanner_passes{0};
+    std::latch bg_ready(2);
+
+    // Concurrent BatchRead thread exercising dual-table probes. Yield each
+    // round so reader-preferring std::shared_mutex on glibc cannot starve the
+    // writers on low-core machines.
+    std::thread reader([&]() {
+        bg_ready.count_down();
+        do {
+            size_t hits = 0;
+            route.BatchRead(writer_keys[0],
+                            [&](size_t, const ObjectMetadata&) { ++hits; });
+            EXPECT_LE(hits, writer_keys[0].size());
+            reader_passes.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::yield();
+        } while (!stop.load(std::memory_order_acquire));
+    });
+
+    // Concurrent ReadCursor thread verifying no duplicate keys mid-migration.
+    std::thread scanner([&]() {
+        bg_ready.count_down();
+        do {
+            std::unordered_set<std::string> seen;
+            for (auto object : route.ReadCursor()) {
+                EXPECT_TRUE(seen.insert(object.key()).second)
+                    << "duplicate key visited by cursor: " << object.key();
+            }
+            scanner_passes.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::yield();
+        } while (!stop.load(std::memory_order_acquire));
+    });
+
+    bg_ready.wait();
+    std::vector<std::thread> threads;
+    for (size_t w = 0; w < kWriters; ++w) {
+        threads.emplace_back([&, w]() {
+            const size_t start = (w == 0) ? 1 : 0;
+            for (size_t i = start; i < writer_keys[w].size(); ++i) {
+                EXPECT_NE(PublishObject(route, writer_keys[w][i]), 0u);
+            }
+        });
+    }
+
+    for (auto& t : threads) {
+        t.join();
+    }
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    scanner.join();
+
+    EXPECT_GT(reader_passes.load(std::memory_order_relaxed), 0u);
+    EXPECT_GT(scanner_passes.load(std::memory_order_relaxed), 0u);
+
+    {
+        auto g = route.Read(anchor_key);
+        ASSERT_TRUE(g.has_value());
+        EXPECT_EQ(&g->slot(), anchor_slot);
+        EXPECT_EQ(&g->key(), anchor_key_ptr);
+    }
+
+    EXPECT_EQ(route.ObjectCount(), kWriters * kKeysPerWriter);
+    EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), kWriters * kKeysPerWriter);
+    for (size_t w = 0; w < kWriters; ++w) {
+        for (const auto& key : writer_keys[w]) {
+            EXPECT_TRUE(route.Contains(key));
+        }
+    }
+}
+
+TEST(ObjectRouteTest, SlotTableCollisionChainEraseAndMovePostconditions) {
+    route::SlotTable table(16);
+    constexpr size_t kSharedHash = 0x123456789abcdef0ULL;
+
+    // Insert 4 keys with the exact same hash so they form one collision chain.
+    auto& n0 = table.EmplaceUnique("chain_0", kSharedHash);
+    auto& n1 = table.EmplaceUnique("chain_1", kSharedHash);
+    auto& n2 = table.EmplaceUnique("chain_2", kSharedHash);
+    auto& n3 = table.EmplaceUnique("chain_3", kSharedHash);
+    EXPECT_EQ(table.size(), 4u);
+    EXPECT_EQ(table.Find({"chain_0", kSharedHash}), &n0);
+    EXPECT_EQ(table.Find({"chain_1", kSharedHash}), &n1);
+    EXPECT_EQ(table.Find({"chain_2", kSharedHash}), &n2);
+    EXPECT_EQ(table.Find({"chain_3", kSharedHash}), &n3);
+
+    // Erase middle, head, tail, and sole node via EraseNode.
+    EXPECT_NE(table.EraseNode(&n1), nullptr);
+    EXPECT_EQ(table.Find({"chain_1", kSharedHash}), nullptr);
+    EXPECT_EQ(table.Find({"chain_0", kSharedHash}), &n0);
+    EXPECT_EQ(table.Find({"chain_2", kSharedHash}), &n2);
+    EXPECT_EQ(table.Find({"chain_3", kSharedHash}), &n3);
+
+    EXPECT_NE(table.EraseNode(&n3), nullptr);  // head
+    auto removed_n0 = table.EraseNode(&n0);    // tail
+    EXPECT_NE(removed_n0, nullptr);
+    EXPECT_EQ(table.EraseNode(removed_n0.get()), nullptr);  // already removed
+    EXPECT_NE(table.EraseNode(&n2), nullptr);               // sole
+    EXPECT_TRUE(table.empty());
+
+    // Move-assignment must leave moved-from table empty with zero buckets.
+    table.EmplaceUnique("moved_key", kSharedHash);
+    route::SlotTable dst;
+    dst = std::move(table);
+    EXPECT_TRUE(table.empty());
+    EXPECT_EQ(table.bucket_count(), 0u);
+    EXPECT_EQ(dst.size(), 1u);
+    EXPECT_NE(dst.Find({"moved_key", kSharedHash}), nullptr);
+
+    // Boundary checks on NextPowerOfTwo including overflow guard.
+    EXPECT_EQ(route::SlotTable::NextPowerOfTwo(0), 16u);
+    EXPECT_EQ(route::SlotTable::NextPowerOfTwo(16), 16u);
+    EXPECT_EQ(route::SlotTable::NextPowerOfTwo(17), 32u);
+    EXPECT_EQ(route::SlotTable::NextPowerOfTwo(1024), 1024u);
+    EXPECT_EQ(route::SlotTable::NextPowerOfTwo(1025), 2048u);
+    const size_t huge = std::numeric_limits<size_t>::max();
+    EXPECT_GE(route::SlotTable::NextPowerOfTwo(huge),
+              (std::numeric_limits<size_t>::max() >> 1) + 1);
+
+    // ShrinkTargetBuckets reserves room for both live entries and worst-case
+    // writes arriving while scanning empty buckets in rehash_old.
+    EXPECT_EQ(route::Stripe::ShrinkTargetBuckets(1, 32768), 1024u);
+    EXPECT_EQ(route::Stripe::ShrinkTargetBuckets(1, 65536), 2048u);
+    EXPECT_EQ(route::Stripe::ShrinkTargetBuckets(512, 65536), 2048u);
+
+    // Direct Stripe checks: OOM backoff counter decrements cleanly, and erasing
+    // the sole remaining node in rehash_old followed by MigrateStepLocked
+    // immediately retires rehash_old's bucket array into `dead`.
+    route::Stripe stripe;
+    EXPECT_FALSE(stripe.ConsumeRehashBackoffLocked());
+    stripe.rehash_backoff.store(3, std::memory_order_relaxed);
+    EXPECT_TRUE(stripe.ConsumeRehashBackoffLocked());
+    EXPECT_TRUE(stripe.ConsumeRehashBackoffLocked());
+    EXPECT_TRUE(stripe.ConsumeRehashBackoffLocked());
+    EXPECT_FALSE(stripe.ConsumeRehashBackoffLocked());
+
+    stripe.slots = route::SlotTable(16);
+    stripe.rehash_old = route::SlotTable(32);
+    auto& survivor = stripe.rehash_old.EmplaceUnique("last_old", kSharedHash);
+    ASSERT_TRUE(stripe.HasOldTableLocked());
+    auto erased = stripe.EraseNodeLocked(&survivor);
+    EXPECT_NE(erased, nullptr);
+    EXPECT_TRUE(stripe.rehash_old.empty());
+    EXPECT_TRUE(stripe.HasOldTableLocked());
+    route::SlotTable dead;
+    stripe.MigrateStepLocked(dead);
+    EXPECT_FALSE(stripe.HasOldTableLocked());
+    EXPECT_EQ(dead.bucket_count(), 32u);
+}
+
+TEST(ObjectRouteTest, StaggeredGrowthThresholdsSpreadAcrossStripes) {
+    ObjectRoute route;
+    uint16_t min_grow = std::numeric_limits<uint16_t>::max();
+    uint16_t max_grow = 0;
+    uint16_t min_shrink = std::numeric_limits<uint16_t>::max();
+    uint16_t max_shrink = 0;
+    for (size_t i = 0; i < ObjectRoute::kStripeCount; ++i) {
+        const uint16_t g = ObjectRouteTestPeer::StripeGrowLoadNum(route, i);
+        const uint16_t s = ObjectRouteTestPeer::StripeShrinkLoadNum(route, i);
+        min_grow = std::min(min_grow, g);
+        max_grow = std::max(max_grow, g);
+        min_shrink = std::min(min_shrink, s);
+        max_shrink = std::max(max_shrink, s);
+    }
+    EXPECT_EQ(min_grow, route::Stripe::kGrowLoadNumMin);
+    EXPECT_EQ(max_grow, route::Stripe::kGrowLoadNumMax);
+    EXPECT_EQ(min_shrink, route::Stripe::kShrinkLoadNumMin);
+    EXPECT_EQ(max_shrink, route::Stripe::kShrinkLoadNumMax);
+    // Bit-reversed assignment spreads adjacent stripes apart instead of
+    // clustering neighboring stripes at the same threshold.
+    EXPECT_NE(ObjectRouteTestPeer::StripeGrowLoadNum(route, 0),
+              ObjectRouteTestPeer::StripeGrowLoadNum(route, 1));
+    EXPECT_NE(ObjectRouteTestPeer::StripeShrinkLoadNum(route, 0),
+              ObjectRouteTestPeer::StripeShrinkLoadNum(route, 1));
+}
+
+TEST(ObjectRouteTest,
+     ConcurrentGrowShrinkAndSameKeyContentionAcrossIncrementalRehash) {
+    ObjectRoute route;
+    const size_t target_stripe = ObjectRouteTestPeer::StripeIndex("churn_0");
+    const auto keys = CollectKeysInStripe(target_stripe, "churn_", 2600);
+
+    // Two writers race on the SAME key set (exercising duplicate-key re-check
+    // across FindOrCreateSlot's unlock/relock window), while two churners
+    // repeatedly tear down and re-publish keys to trigger concurrent grow and
+    // shrink rehash_preparing races.
+    std::atomic<bool> stop{false};
+    std::atomic<size_t> observed_migrations{0};
+    std::atomic<size_t> reader_passes{0};
+    std::atomic<size_t> scanner_passes{0};
+    std::latch bg_ready(2);
+
+    std::thread reader([&]() {
+        bg_ready.count_down();
+        do {
+            size_t hits = 0;
+            route.BatchRead(keys,
+                            [&](size_t, const ObjectMetadata&) { ++hits; });
+            EXPECT_LE(hits, keys.size());
+            reader_passes.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::yield();
+        } while (!stop.load(std::memory_order_acquire));
+    });
+
+    std::thread scanner([&]() {
+        bg_ready.count_down();
+        do {
+            std::unordered_set<std::string> seen;
+            for (auto object : route.ReadCursor()) {
+                EXPECT_TRUE(seen.insert(object.key()).second)
+                    << "duplicate key visited by cursor: " << object.key();
+            }
+            scanner_passes.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::yield();
+        } while (!stop.load(std::memory_order_acquire));
+    });
+
+    bg_ready.wait();
+    std::vector<std::thread> workers;
+
+    for (int w = 0; w < 2; ++w) {
+        workers.emplace_back([&]() {
+            for (const auto& key : keys) {
+                (void)PublishObject(route, key);
+                if (ObjectRouteTestPeer::StripeHasOldTable(route,
+                                                           target_stripe)) {
+                    observed_migrations.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (int c = 0; c < 2; ++c) {
+        workers.emplace_back([&, c]() {
+            for (int round = 0; round < 3; ++round) {
+                for (size_t i = static_cast<size_t>(c); i < keys.size();
+                     i += 2) {
+                    (void)TearDownKey(route, keys[i]);
+                    if (ObjectRouteTestPeer::StripeHasOldTable(route,
+                                                               target_stripe)) {
+                        observed_migrations.fetch_add(
+                            1, std::memory_order_relaxed);
+                    }
+                }
+                for (size_t i = static_cast<size_t>(c); i < keys.size();
+                     i += 2) {
+                    (void)PublishObject(route, keys[i]);
+                    if (ObjectRouteTestPeer::StripeHasOldTable(route,
+                                                               target_stripe)) {
+                        observed_migrations.fetch_add(
+                            1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+
+    for (auto& t : workers) {
+        t.join();
+    }
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    scanner.join();
+
+    EXPECT_GT(observed_migrations.load(std::memory_order_relaxed), 0u);
+    EXPECT_GT(reader_passes.load(std::memory_order_relaxed), 0u);
+    EXPECT_GT(scanner_passes.load(std::memory_order_relaxed), 0u);
+    // After workers settle, ensure every key can be cleanly published and
+    // torn down with zero leaked slots and full bucket reclamation.
+    for (const auto& key : keys) {
+        (void)PublishObject(route, key);
+    }
+    EXPECT_EQ(route.ObjectCount(), keys.size());
+    EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), keys.size());
+    for (const auto& key : keys) {
+        ASSERT_TRUE(TearDownKey(route, key));
+    }
+    EXPECT_EQ(route.ObjectCount(), 0u);
+    EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), 0u);
+    EXPECT_EQ(ObjectRouteTestPeer::StripeBucketCount(route, target_stripe), 0u);
+}
+
+TEST(ObjectRouteTest,
+     MigrationEdgeCasesShrinkBurstOldTableDrainAndDeferredCursor) {
+    ObjectRoute route;
+    const size_t stripe = ObjectRouteTestPeer::StripeIndex("edge_0");
+    constexpr size_t kTotalKeys = 5200;
+    const auto keys = CollectKeysInStripe(stripe, "edge_", kTotalKeys);
+
+    // 1. Grow past 4096 buckets.
+    constexpr size_t kInitialKeys = 3200;
+    for (size_t i = 0; i < kInitialKeys; ++i) {
+        ASSERT_NE(PublishObject(route, keys[i]), 0u);
+    }
+    ASSERT_GE(ObjectRouteTestPeer::StripeActiveBucketCount(route, stripe),
+              4096u);
+
+    // 2. Trigger incremental shrink and immediately hit it with a write burst
+    //    while `rehash_old` is active.
+    size_t erased_up_to = 0;
+    while (erased_up_to < kInitialKeys &&
+           !ObjectRouteTestPeer::StripeHasOldTable(route, stripe)) {
+        ASSERT_TRUE(TearDownKey(route, keys[erased_up_to++]));
+    }
+    ASSERT_TRUE(ObjectRouteTestPeer::StripeHasOldTable(route, stripe));
+
+    // Also verify WriteCursor visits every live object once mid-shrink.
+    {
+        std::unordered_set<std::string> seen;
+        for (auto object : route.WriteCursor()) {
+            EXPECT_TRUE(seen.insert(object.key()).second);
+        }
+        EXPECT_EQ(seen.size(), kInitialKeys - erased_up_to);
+    }
+
+    // Also verify ReadCursor defers a busy slot living in `rehash_old` and
+    // replays it once unlocked (synchronized deterministically via promise).
+    {
+        ASSERT_GT(ObjectRouteTestPeer::StripeMigratingCount(route, stripe),
+                  route::Stripe::kRehashStep);
+        const auto old_key =
+            ObjectRouteTestPeer::LastMigratingKey(route, stripe);
+        ASSERT_TRUE(old_key.has_value());
+        const size_t expected_count = kInitialKeys - erased_up_to;
+        std::promise<void> reached_other_keys;
+        auto reached_future = reached_other_keys.get_future();
+        bool signaled = false;
+
+        // Pick a key at the tail of `rehash_old` (> kRehashStep nodes behind
+        // `rehash_idx`), so even if `Write()` triggers one sampled
+        // `MaybeMigrateOnRead()` step, `*old_key` remains in `rehash_old`.
+        auto busy = route.Write(*old_key);
+        ASSERT_TRUE(busy.has_value());
+        ASSERT_TRUE(ObjectRouteTestPeer::IsKeyInOldTable(route, *old_key));
+
+        std::vector<std::string> visited;
+        std::thread cursor_thread([&]() {
+            for (auto object : route.ReadCursor()) {
+                visited.push_back(object.key());
+                if (!signaled && visited.size() == expected_count - 1) {
+                    signaled = true;
+                    reached_other_keys.set_value();
+                }
+            }
+        });
+
+        // Always release the write lock and join `cursor_thread` before
+        // asserting, so a timeout can never leak a joinable std::thread.
+        const auto wait_status =
+            reached_future.wait_for(std::chrono::seconds(5));
+        busy.reset();
+        cursor_thread.join();
+
+        ASSERT_EQ(wait_status, std::future_status::ready);
+        EXPECT_EQ(visited.size(), expected_count);
+        EXPECT_EQ(visited.back(), *old_key);
+    }
+
+    // Burst-insert new keys while shrink is in progress and verify clean
+    // drain convergence with zero duplicates.
+    for (size_t i = kInitialKeys; i < kTotalKeys; ++i) {
+        ASSERT_NE(PublishObject(route, keys[i]), 0u);
+    }
+    EXPECT_EQ(route.ObjectCount(),
+              (kInitialKeys - erased_up_to) + (kTotalKeys - kInitialKeys));
+
+    // 3. Trigger a fresh migration, then tear down keys from the tail of
+    //    `rehash_old` (so EraseNodeLocked actually hits `rehash_old` before
+    //    MigrateStepLocked drains them) and verify `rehash_old` retires.
+    size_t cursor_idx = erased_up_to;
+    while (cursor_idx < kTotalKeys &&
+           !ObjectRouteTestPeer::StripeHasOldTable(route, stripe)) {
+        ASSERT_TRUE(TearDownKey(route, keys[cursor_idx++]));
+    }
+    ASSERT_TRUE(ObjectRouteTestPeer::StripeHasOldTable(route, stripe));
+    const auto old_keys = ObjectRouteTestPeer::MigratingKeys(route, stripe);
+    ASSERT_FALSE(old_keys.empty());
+    ASSERT_TRUE(ObjectRouteTestPeer::IsKeyInOldTable(route, old_keys.back()));
+    for (auto it = old_keys.rbegin(); it != old_keys.rend(); ++it) {
+        ASSERT_TRUE(TearDownKey(route, *it));
+    }
+    EXPECT_FALSE(ObjectRouteTestPeer::StripeHasOldTable(route, stripe));
+
+    // 4. Full state-machine round-trip: drain to 0 buckets, then re-grow from
+    //    0 -> <1024 sync path -> >=1024 incremental path.
+    for (const auto& key : keys) {
+        (void)TearDownKey(route, key);
+    }
+    EXPECT_EQ(route.ObjectCount(), 0u);
+    EXPECT_EQ(ObjectRouteTestPeer::StripeBucketCount(route, stripe), 0u);
+
+    bool regrew_incrementally = false;
+    for (size_t i = 0; i < 2000; ++i) {
+        ASSERT_NE(PublishObject(route, keys[i]), 0u);
+        if (ObjectRouteTestPeer::StripeHasOldTable(route, stripe)) {
+            regrew_incrementally = true;
+        }
+    }
+    EXPECT_TRUE(regrew_incrementally);
+    EXPECT_EQ(route.ObjectCount(), 2000u);
+}
+
+TEST(ObjectRouteTest, ReadAndModifyOnlyWorkloadDrainsActiveMigration) {
+    ObjectRoute route;
+    const size_t stripe = ObjectRouteTestPeer::StripeIndex("steady_0");
+    constexpr size_t kKeys = 2600;
+    const auto keys = CollectKeysInStripe(stripe, "steady_", kKeys);
+
+    // 1. Trigger an active growth migration, then perform ONLY Read() and
+    //    Write() (no key creation or deletion) and verify rehash_old drains.
+    size_t published = 0;
+    while (published < kKeys &&
+           !ObjectRouteTestPeer::StripeHasOldTable(route, stripe)) {
+        ASSERT_NE(PublishObject(route, keys[published++]), 0u);
+    }
+    ASSERT_TRUE(ObjectRouteTestPeer::StripeHasOldTable(route, stripe));
+
+    for (size_t step = 0;
+         step < 4096 && ObjectRouteTestPeer::StripeHasOldTable(route, stripe);
+         ++step) {
+        if (step % 2 == 0) {
+            auto r = route.Read(keys[step % published]);
+            ASSERT_TRUE(r.has_value());
+        } else {
+            auto w = route.Write(keys[step % published]);
+            ASSERT_TRUE(w.has_value());
+        }
+    }
+    EXPECT_FALSE(ObjectRouteTestPeer::StripeHasOldTable(route, stripe));
+
+    // 2. Grow further, trigger an active shrink migration, then perform ONLY
+    //    grouped BatchRead (>= 256 keys, exercising BatchReadGrouped's
+    //    MaybeMigrateOnRead) and verify high-water old buckets are reclaimed.
+    while (published < kKeys) {
+        ASSERT_NE(PublishObject(route, keys[published++]), 0u);
+    }
+    const size_t high_water =
+        ObjectRouteTestPeer::StripeBucketCount(route, stripe);
+    size_t erased = 0;
+    while (erased < published &&
+           !ObjectRouteTestPeer::StripeHasOldTable(route, stripe)) {
+        ASSERT_TRUE(TearDownKey(route, keys[erased++]));
+    }
+    ASSERT_TRUE(ObjectRouteTestPeer::StripeHasOldTable(route, stripe));
+    ASSERT_LT(erased + 256, published);
+
+    const std::vector<std::string> probe_batch(keys.begin() + erased,
+                                               keys.begin() + erased + 260);
+    for (size_t step = 0;
+         step < 4096 && ObjectRouteTestPeer::StripeHasOldTable(route, stripe);
+         ++step) {
+        size_t hits = 0;
+        route.BatchRead(probe_batch,
+                        [&](size_t, const ObjectMetadata&) { ++hits; });
+        EXPECT_EQ(hits, probe_batch.size());
+    }
+    EXPECT_FALSE(ObjectRouteTestPeer::StripeHasOldTable(route, stripe));
+    EXPECT_LE(ObjectRouteTestPeer::StripeBucketCount(route, stripe),
+              high_water / 2);
 }
 
 }  // namespace
